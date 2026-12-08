@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-"""Voice Keeper — бот сидит в голосовом канале 24/7.
+"""Voice Keeper Multi — несколько бот-аккаунтов стоят в голосовых каналах 24/7.
 
-Управление командами в чате (канал COMMAND_CHANNEL_ID):
-    !on   — зайти в голосовой канал и держаться в нём, пока не выключат
-    !off  — выйти из канала
+Бот-аккаунт — приложение в Discord Developer Portal со своим токеном. Токен личного
+аккаунта сюда не подходит: библиотека всегда отправляет `Authorization: Bot <token>`,
+а Discord отклоняет такой заголовок для аккаунта (`Improper token`). Вход под аккаунтом
+(self-bot) запрещён правилами Discord.
 
-Команда удаляется после обработки (нужно право «Управлять сообщениями»), вместо неё
-на 5 секунд появляется подтверждение. Микрофон и звук выключены, музыка не нужна,
-ffmpeg не требуется.
+Команды в канале COMMAND_CHANNEL_ID (отвечает только первый бот из списка):
+    !on     — все боты заходят в свои каналы и держатся там
+    !off    — все выходят из каналов
+    !panel  — статус: кто в сети и в каком канале
 
-Это бот-аккаунт со своим токеном: у него своё имя и аватар, в списке участников он
-помечен как БОТ. Токен личного аккаунта (self-bot) использовать нельзя — это нарушение
-правил Discord и блокировка аккаунта.
+Команда удаляется после обработки (право «Управлять сообщениями»), вместо неё
+на 5 секунд появляется подтверждение. Микрофон и звук выключены, ffmpeg не нужен.
 
 Переменные окружения (см. .env.example):
-    DISCORD_TOKEN       — токен бота (обязательно)
-    COMMAND_CHANNEL_ID  — канал, где пишутся !on / !off (обязательно)
-    VOICE_CHANNEL_ID    — голосовой канал, в котором сидеть (обязательно)
-    OWNER_ID            — id пользователя, чьи команды слушаем (необязательно)
+    DISCORD_TOKENS      — токены ботов через запятую (или DISCORD_TOKEN / DISCORD_TOKEN_1..6)
+    COMMAND_CHANNEL_ID  — канал, где пишутся команды
+    VOICE_CHANNEL_IDS   — голосовые каналы через запятую (или VOICE_CHANNEL_ID)
+    OWNER_IDS           — кому можно команды, через запятую (или OWNER_ID); пусто — всем
+    COMMAND_GUILD_ID    — принимать команды только на этом сервере (необязательно)
     PORT                — Render передаёт сам; включает keep-alive HTTP-ответчик
-    RENDER_EXTERNAL_URL — Render передаёт сам; раз в 10 минут бот пингует себя,
-                          чтобы бесплатный Web Service не засыпал
+    RENDER_EXTERNAL_URL — Render передаёт сам; раз в 10 минут бот пингует себя
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -41,7 +43,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-# Бот ничего не говорит и не слушает.
+# Боты ничего не говорят и не слушают.
 SELF_MUTE = True
 SELF_DEAF = True
 
@@ -49,10 +51,11 @@ SELF_DEAF = True
 REJOIN_MIN = 3
 REJOIN_MAX = 60
 
-# Сколько висит подтверждение «включил/выключил», чтобы не засорять канал.
+# Сколько висит подтверждение команды, чтобы не засорять канал.
 CONFIRM_TTL = 5
+PANEL_TTL = 30
 
-# Вход в Discord: три попытки, паузы между ними.
+# Вход в Discord: три попытки на один токен.
 LOGIN_TRIES = 3
 LOGIN_PAUSE = (5, 10)
 
@@ -63,8 +66,38 @@ log = logging.getLogger("voice-keeper")
 
 # ────────────────────────────── настройки ──────────────────────────────
 
+def load_dotenv() -> None:
+    """Читает .env рядом с bot.py. Заданные переменные не перекрывает.
+
+    Нужно для локального запуска: `python bot.py` не читает .env сам.
+    """
+    path = Path(__file__).with_name(".env")
+    try:
+        lines = path.read_text("utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def _env(name: str) -> str:
     return (os.getenv(name) or "").strip()
+
+
+def _env_list(name: str) -> list[str]:
+    raw = _env(name)
+    if not raw:
+        return []
+    return [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
 
 
 def normalize_token(raw: str) -> str:
@@ -91,6 +124,11 @@ def diagnose_token(token: str) -> str | None:
     return None
 
 
+def token_fingerprint(token: str) -> str:
+    """Короткий отпечаток токена для сравнения. Сам токен в лог не попадает."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
 def _snowflake(name: str, value: str) -> int:
     # Discord id — 17–20 цифр. Название канала или ссылка сюда не подходят.
     if not (value.isdigit() and 17 <= len(value) <= 20):
@@ -100,36 +138,67 @@ def _snowflake(name: str, value: str) -> int:
 
 @dataclass(frozen=True)
 class Config:
-    token: str
+    tokens: tuple[str, ...]
     command_channel: int
-    voice_channel: int
-    owner: int | None = None
+    voice_channels: tuple[int, ...]
+    owners: frozenset[int] = frozenset()
+    command_guild: int | None = None
+
+
+def collect_tokens() -> tuple[str, ...]:
+    """Собирает токены из DISCORD_TOKENS, DISCORD_TOKEN или DISCORD_TOKEN_1..6."""
+    raw: list[str] = _env_list("DISCORD_TOKENS")
+    if not raw:
+        single = _env("DISCORD_TOKEN")
+        if single:
+            raw = [single]
+    if not raw:
+        raw = [value for value in (_env(f"DISCORD_TOKEN_{i}") for i in range(1, 7)) if value]
+
+    tokens: list[str] = []
+    for index, item in enumerate(raw, start=1):
+        token = normalize_token(item)
+        problem = diagnose_token(token)
+        if problem is not None:
+            log.warning("✖ токен #%d пропущен: %s", index, problem)
+            continue
+        if token in tokens:
+            log.warning("✖ токен #%d повторяет предыдущий — пропущен", index)
+            continue
+        tokens.append(token)
+
+    if not tokens:
+        raise SystemExit(
+            "✖ Нет ни одного токена бота.\n"
+            "  Задайте DISCORD_TOKENS (через запятую) или DISCORD_TOKEN.\n"
+            "  На Render: Environment → Add Environment Variable → DISCORD_TOKENS."
+        )
+    return tuple(tokens)
 
 
 def read_config() -> Config:
-    token = normalize_token(_env("DISCORD_TOKEN"))
-    if not token:
-        raise SystemExit(
-            "✖ Не задан DISCORD_TOKEN.\n"
-            "  Локально: скопируйте .env.example в .env и заполните.\n"
-            "  На Render: Environment → Add Environment Variable → DISCORD_TOKEN."
-        )
+    tokens = collect_tokens()
+    command_channel = _snowflake("COMMAND_CHANNEL_ID", _env("COMMAND_CHANNEL_ID"))
 
-    problem = diagnose_token(token)
-    if problem is not None:
-        raise SystemExit(
-            f"✖ DISCORD_TOKEN не похож на токен бота: {problem}.\n"
-            "  Discord Developer Portal → ваше приложение → Bot → Reset Token → Copy.\n"
-            "  Затем Render → Environment → DISCORD_TOKEN → вставьте новое значение без кавычек и пробелов."
-        )
+    voice_raw = _env_list("VOICE_CHANNEL_IDS") or ([_env("VOICE_CHANNEL_ID")] if _env("VOICE_CHANNEL_ID") else [])
+    voice_channels = tuple(_snowflake("VOICE_CHANNEL_IDS (или VOICE_CHANNEL_ID)", item) for item in voice_raw)
+    if not voice_channels:
+        raise SystemExit("✖ Не задан VOICE_CHANNEL_IDS (или VOICE_CHANNEL_ID).")
 
-    owner_raw = _env("OWNER_ID")
-    return Config(
-        token=token,
-        command_channel=_snowflake("COMMAND_CHANNEL_ID", _env("COMMAND_CHANNEL_ID")),
-        voice_channel=_snowflake("VOICE_CHANNEL_ID", _env("VOICE_CHANNEL_ID")),
-        owner=_snowflake("OWNER_ID", owner_raw) if owner_raw else None,
-    )
+    owner_raw = _env_list("OWNER_IDS") or _env_list("OWNER_ID") or _env_list("ALLOWED_USER_IDS")
+    owners = frozenset(_snowflake("OWNER_IDS (или OWNER_ID)", item) for item in owner_raw)
+
+    guild_raw = _env("COMMAND_GUILD_ID")
+    command_guild = _snowflake("COMMAND_GUILD_ID", guild_raw) if guild_raw else None
+
+    for index, token in enumerate(tokens, start=1):
+        log.info(
+            "токен #%d: %d символов, отпечаток %s",
+            index,
+            len(token),
+            token_fingerprint(token),
+        )
+    return Config(tokens, command_channel, voice_channels, owners, command_guild)
 
 
 # ─────────────────────────── состояние на диске ───────────────────────────
@@ -147,6 +216,23 @@ def save_state(on: bool) -> None:
         STATE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", "utf-8")
     except OSError as exc:
         log.warning("✖ не смог сохранить состояние: %s", exc)
+
+
+class Runtime:
+    """Общее состояние всех ботов: включено или нет."""
+
+    def __init__(self) -> None:
+        self.enabled = load_state()
+        self.stopping = False
+
+    def set_enabled(self, value: bool, reason: str) -> bool:
+        if self.enabled == value:
+            log.info("= уже %s (%s)", "включено" if value else "выключено", reason)
+            return False
+        self.enabled = value
+        save_state(value)
+        log.info("%s (%s)", "▶ включено" if value else "⏸ выключено", reason)
+        return True
 
 
 # ─────────────────────── keep-alive для Render ───────────────────────
@@ -181,18 +267,28 @@ def start_web_keepalive() -> None:
 
 # ────────────────────────────── бот ──────────────────────────────
 
-class VoiceKeeper(commands.Bot):
-    def __init__(self, config: Config) -> None:
+class KeeperClient(commands.Bot):
+    """Один бот: держит голосовые каналы и слушает команды."""
+
+    def __init__(
+        self,
+        config: Config,
+        runtime: Runtime,
+        slots: list["Slot"],
+        index: int,
+        reply_bot: bool,
+    ) -> None:
         intents = discord.Intents.default()
         intents.message_content = True  # привилегированный intent, включается в кабинете
         super().__init__(command_prefix="!", intents=intents, help_command=None)
-        self.config = config
 
-        # Включается командой !on и переживает перезапуск через state.json.
-        self.enabled = False
-        self.target_channel_id = config.voice_channel
+        self.config = config
+        self.runtime = runtime
+        self.slots = slots
+        self.index = index
+        self.reply_bot = reply_bot  # отвечает в чат только первый бот, чтобы не спамить
+        self.targets = list(config.voice_channels)
         self.keeper_task: asyncio.Task | None = None
-        self._stopping = False
 
         # В discord.py 2.x методы-команды класса сами не регистрируются, а
         # привязанный метод в commands.Command не годится — оборачиваем в функцию.
@@ -202,111 +298,121 @@ class VoiceKeeper(commands.Bot):
         async def off_cmd(ctx: commands.Context) -> None:
             await self.command_off(ctx)
 
+        async def panel_cmd(ctx: commands.Context) -> None:
+            await self.command_panel(ctx)
+
         self.add_command(commands.Command(on_cmd, name="on"))
         self.add_command(commands.Command(off_cmd, name="off"))
+        self.add_command(commands.Command(panel_cmd, name="panel"))
 
     # ── голос ──
 
-    async def join_once(self) -> None:
-        """Одна попытка встать в канал. Причину неудачи отдаём исключением."""
-        channel = self.get_channel(self.target_channel_id)
-        if channel is None:
-            channel = await self.fetch_channel(self.target_channel_id)
+    async def ensure_voice(self) -> list[str]:
+        """Ставит бота в каждый канал из списка. Возвращает список проблем."""
+        problems: list[str] = []
+        used_guilds: set[int] = set()
 
-        if not isinstance(channel, discord.VoiceChannel):
-            raise RuntimeError(
-                f"канал {self.target_channel_id} не найден или это не голосовой канал "
-                "(бот приглашён на сервер?)"
-            )
+        for target in list(self.targets):
+            channel = self.get_channel(target)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(target)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                    problems.append(f"канал {target}: {exc}")
+                    continue
 
-        permissions = channel.permissions_for(channel.guild.me)
-        if not permissions.connect:
-            raise RuntimeError(f"нет права «Подключаться» в канале «{channel.name}»")
-
-        await channel.connect(
-            self_deaf=SELF_DEAF,
-            self_mute=SELF_MUTE,
-            timeout=30.0,
-            reconnect=True,
-        )
-        log.info("✔ сижу в «%s» на сервере «%s» — держу", channel.name, channel.guild.name)
-
-    async def keeper_loop(self) -> None:
-        """Держит бота в канале: вход, возврат после обрыва/кика, выход по !off."""
-        backoff = REJOIN_MIN
-
-        while not self.is_closed():
-            voice = self.voice_clients[0] if self.voice_clients else None
-
-            if not self.enabled:
-                backoff = REJOIN_MIN
-                if voice is not None:
-                    log.info("⏸ выключаюсь — выхожу из канала")
-                    try:
-                        await voice.disconnect(force=True)
-                    except Exception as exc:  # noqa: BLE001 — выход не должен падать
-                        log.warning("✖ не смог закрыть соединение: %s", exc)
-                await asyncio.sleep(1)
+            if not isinstance(channel, discord.VoiceChannel):
+                problems.append(f"канал {target} не голосовой (или бот не на сервере)")
                 continue
 
-            if voice is not None and voice.is_connected():
-                backoff = REJOIN_MIN
-                await asyncio.sleep(5)
+            guild = channel.guild
+            if guild.id in used_guilds:
+                continue  # в одном сервере бот может быть только в одном канале
+
+            used_guilds.add(guild.id)
+            if not channel.permissions_for(guild.me).connect:
+                problems.append(f"нет права «Подключаться» в «{channel.name}»")
+                continue
+
+            voice = guild.voice_client
+            if voice is not None and voice.is_connected() and voice.channel and voice.channel.id == channel.id:
                 continue
 
             if voice is not None:
                 try:
                     await voice.disconnect(force=True)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("✖ %s: не смог закрыть старое соединение: %s", guild.name, exc)
 
             try:
-                await self.join_once()
-                backoff = REJOIN_MIN
-                await asyncio.sleep(5)
+                await channel.connect(self_deaf=SELF_DEAF, self_mute=SELF_MUTE, timeout=30.0, reconnect=True)
+                log.info("✔ бот #%d стоит в «%s» / «%s»", self.index + 1, guild.name, channel.name)
             except Exception as exc:  # noqa: BLE001 — любая причина значит «пробуем снова»
-                log.warning("↻ %s — вернусь через %d с", exc, backoff)
+                problems.append(f"«{channel.name}»: {exc}")
+
+        return problems
+
+    async def keeper_loop(self) -> None:
+        """Держит бота в каналах: вход, возврат после обрыва/кика, выход по !off."""
+        backoff = REJOIN_MIN
+
+        while not self.is_closed() and not self.runtime.stopping:
+            if not self.runtime.enabled:
+                backoff = REJOIN_MIN
+                for voice in list(self.voice_clients):
+                    try:
+                        await voice.disconnect(force=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                await asyncio.sleep(1)
+                continue
+
+            problems = await self.ensure_voice()
+            if problems:
+                for problem in problems:
+                    log.warning("↻ бот #%d: %s — вернусь через %d с", self.index + 1, problem, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, REJOIN_MAX)
+            else:
+                backoff = REJOIN_MIN
+                await asyncio.sleep(5)
 
-    # ── состояние ──
-
-    def set_enabled(self, next_value: bool, reason: str) -> bool:
-        """Переключает режим. Возвращает True, если состояние действительно изменилось."""
-        if self.enabled == next_value:
-            log.info("= уже %s (%s)", "включено" if next_value else "выключено", reason)
-            return False
-        self.enabled = next_value
-        save_state(next_value)
-        log.info("%s (%s)", "▶ включено" if next_value else "⏸ выключено", reason)
-        return True
-
-    # ── вспомогательное ──
+    # ── команды ──
 
     async def allowed(self, ctx: commands.Context) -> bool:
         if ctx.author.bot:
             return False
         if ctx.channel.id != self.config.command_channel:
             return False
-        if self.config.owner is not None and ctx.author.id != self.config.owner:
+        if self.config.command_guild is not None:
+            guild = getattr(ctx, "guild", None)
+            if guild is None or guild.id != self.config.command_guild:
+                return False
+        if self.config.owners and ctx.author.id not in self.config.owners:
             return False
         return True
 
-    async def delete_command(self, ctx: commands.Context) -> None:
+    def channels_text(self) -> str:
+        return ", ".join(f"<#{channel_id}>" for channel_id in self.config.voice_channels)
+
+    async def respond(self, ctx: commands.Context, text: str, ttl: int = CONFIRM_TTL) -> None:
+        """Удаляет команду и показывает ответ на несколько секунд. Отвечает только первый бот."""
+        if not self.reply_bot:
+            return
+
         try:
             await ctx.message.delete()
         except discord.HTTPException as exc:
             log.warning("✖ не смог удалить команду (нужно право «Управлять сообщениями»): %s", exc.text)
 
-    async def confirm(self, channel: discord.abc.Messageable, text: str) -> None:
         try:
-            message = await channel.send(text)
+            message = await ctx.channel.send(text)
         except discord.HTTPException as exc:
             log.warning("✖ не смог ответить в канал: %s", exc.text)
             return
 
         async def remove_later() -> None:
-            await asyncio.sleep(CONFIRM_TTL)
+            await asyncio.sleep(ttl)
             try:
                 await message.delete()
             except discord.HTTPException:
@@ -314,26 +420,29 @@ class VoiceKeeper(commands.Bot):
 
         asyncio.create_task(remove_later())
 
-    # ── команды ──
-
     async def command_on(self, ctx: commands.Context) -> None:
         if not await self.allowed(ctx):
             return
-        await self.delete_command(ctx)
-        changed = self.set_enabled(True, f"команда !on от {ctx.author}")
-        await self.confirm(
-            ctx.channel,
-            f"🟢 Захожу в <#{self.target_channel_id}> и остаюсь там до `!off`."
+        changed = self.runtime.set_enabled(True, f"!on от {ctx.author}")
+        await self.respond(
+            ctx,
+            f"🟢 Захожу в {self.channels_text()} и остаюсь там до `!off`."
             if changed
-            else f"🟢 Уже сижу в <#{self.target_channel_id}>.",
+            else f"🟢 Уже сижу в {self.channels_text()}.",
         )
 
     async def command_off(self, ctx: commands.Context) -> None:
         if not await self.allowed(ctx):
             return
-        await self.delete_command(ctx)
-        changed = self.set_enabled(False, f"команда !off от {ctx.author}")
-        await self.confirm(ctx.channel, "🔴 Вышел из канала." if changed else "🔴 Уже выключен.")
+        changed = self.runtime.set_enabled(False, f"!off от {ctx.author}")
+        await self.respond(ctx, "🔴 Вышел из каналов." if changed else "🔴 Уже выключено.")
+
+    async def command_panel(self, ctx: commands.Context) -> None:
+        if not await self.allowed(ctx) or not self.reply_bot:
+            return
+        lines = [f"📊 Ботов: {len(self.slots)} · режим: {'включён' if self.runtime.enabled else 'выключен'}"]
+        lines.extend(slot.describe() for slot in self.slots)
+        await self.respond(ctx, "\n".join(lines), ttl=PANEL_TTL)
 
     # ── события ──
 
@@ -346,30 +455,40 @@ class VoiceKeeper(commands.Bot):
         if self.user is None or member.id != self.user.id:
             return
 
-        if after.channel is not None:
-            if after.channel.id != self.target_channel_id:
-                self.target_channel_id = after.channel.id
-                log.info("→ канал сменён на %s, остаюсь там", self.target_channel_id)
+        if after.channel is None:
+            if before.channel is not None and self.runtime.enabled:
+                log.info("бота #%d убрали из канала — keeper вернёт его", self.index + 1)
             return
 
-        if before.channel is not None and self.enabled:
-            log.info("бота убрали из канала — keeper вернёт его")
+        guild_id = after.channel.guild.id
+        for position, channel_id in enumerate(self.targets):
+            channel = self.get_channel(channel_id)
+            if channel is None or channel.guild.id != guild_id:
+                continue
+            if channel_id != after.channel.id:
+                self.targets[position] = after.channel.id
+                log.info("→ бот #%d: канал сменён на %s, остаюсь там", self.index + 1, after.channel.name)
+            return
 
     async def on_ready(self) -> None:
-        log.info("бот %s в сети", self.user)
+        log.info("бот #%d в сети: %s", self.index + 1, self.user)
         if self.keeper_task is not None:
             return  # переподключение гейтвея: состояние уже загружено
 
-        log.info("команды: канал %s · войс: %s", self.config.command_channel, self.config.voice_channel)
-        self.enabled = load_state()
-        if self.enabled:
-            log.info("состояние с прошлого запуска: включено — возвращаюсь в канал")
+        log.info(
+            "бот #%d: команды в %s · войсы %s",
+            self.index + 1,
+            self.config.command_channel,
+            ", ".join(str(channel_id) for channel_id in self.config.voice_channels),
+        )
+        if self.runtime.enabled:
+            log.info("бот #%d: режим включён — захожу в каналы", self.index + 1)
         else:
-            log.info("состояние с прошлого запуска: выключено — жду !on")
+            log.info("бот #%d: режим выключен — жду !on", self.index + 1)
 
         self.keeper_task = asyncio.create_task(self.keeper_loop())
-        asyncio.create_task(self.self_ping_loop())
-        self._install_sigterm()
+        if self.reply_bot:  # один self-ping на весь сервис
+            asyncio.create_task(self.self_ping_loop())
 
     # ── Render ──
 
@@ -386,24 +505,114 @@ class VoiceKeeper(commands.Bot):
             except Exception as exc:  # noqa: BLE001
                 log.warning("self-ping не удался: %s", exc)
 
-    def _install_sigterm(self) -> None:
-        """Render присылает SIGTERM при рестарте — закрываемся без шума."""
-        loop = asyncio.get_running_loop()
 
-        def handler(*_args) -> None:
-            if self._stopping:
-                return
-            self._stopping = True
-            log.info("⏻ остановка — выхожу из канала")
-            asyncio.run_coroutine_threadsafe(self.close(), loop)
+class Slot:
+    """Один токен из списка: держит свой клиент и перезапускает вход."""
 
+    def __init__(self, token: str, index: int, config: Config, runtime: Runtime, slots: list["Slot"]) -> None:
+        self.token = token
+        self.index = index
+        self.config = config
+        self.runtime = runtime
+        self.slots = slots
+        self.reply_bot = index == 0
+        self.client: KeeperClient | None = None
+        self.failed = False
+
+    def describe(self) -> str:
+        client = self.client
+        if client is None or client.user is None:
+            return f"• #{self.index + 1}: не в сети"
+        if self.failed:
+            return f"• #{self.index + 1}: токен не принят"
+        places = [voice.channel.name for voice in client.voice_clients if voice.is_connected() and voice.channel]
+        return f"• #{self.index + 1} {client.user}: " + (", ".join(places) if places else "не в голосе")
+
+    async def drop_client(self) -> None:
+        """Закрывает клиент после неудачного входа, чтобы aiohttp не ругался на сессию."""
+        client = self.client
+        if client is None:
+            return
         try:
-            signal.signal(signal.SIGTERM, handler)
-        except (ValueError, OSError, AttributeError):
-            pass  # не главный поток или сигнала нет — не критично
+            await client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def run(self) -> None:
+        for attempt in range(1, LOGIN_TRIES + 1):
+            client = KeeperClient(self.config, self.runtime, self.slots, self.index, self.reply_bot)
+            self.client = client
+            try:
+                await client.start(self.token)
+                return  # штатная остановка
+            except discord.LoginFailure as exc:
+                log.error(
+                    "✖ бот #%d: Discord не принял токен: %s (попытка %d из %d)",
+                    self.index + 1,
+                    exc,
+                    attempt,
+                    LOGIN_TRIES,
+                )
+                await self.drop_client()
+                if self.runtime.stopping:
+                    return
+                if attempt < LOGIN_TRIES:
+                    pause = LOGIN_PAUSE[min(attempt - 1, len(LOGIN_PAUSE) - 1)]
+                    log.error("  повтор через %d с", pause)
+                    await asyncio.sleep(pause)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — сеть и прочее: пробуем снова
+                log.error("✖ бот #%d: ошибка соединения: %s", self.index + 1, exc)
+                await self.drop_client()
+                if self.runtime.stopping:
+                    return
+                await asyncio.sleep(30)
+
+        self.failed = True
+        log.error("✖ бот #%d: токен недействителен.", self.index + 1)
+        log.error("  1. Developer Portal → Bot → Reset Token → Copy (старый токен мог быть отозван).")
+        log.error("  2. Render → Environment → DISCORD_TOKENS: вставьте токен целиком, без кавычек.")
+        log.error("  3. Save Changes и дождитесь нового деплоя.")
 
 
-def main() -> None:
+async def main() -> int:
+    config = read_config()
+    runtime = Runtime()
+    slots: list[Slot] = []
+    for index, token in enumerate(config.tokens):
+        slots.append(Slot(token, index, config, runtime, slots))
+
+    log.info(
+        "ботов: %d, войсов: %d, режим: %s",
+        len(slots),
+        len(config.voice_channels),
+        "включён" if runtime.enabled else "выключен",
+    )
+
+    loop = asyncio.get_running_loop()
+
+    def stop(*_args) -> None:
+        if runtime.stopping:
+            return
+        runtime.stopping = True
+        log.info("⏻ остановка — выхожу из каналов")
+        for slot in slots:
+            if slot.client is not None:
+                asyncio.run_coroutine_threadsafe(slot.client.close(), loop)
+
+    try:
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+    except (ValueError, OSError, AttributeError):
+        pass  # не главный поток или сигнала нет — не критично
+
+    await asyncio.gather(*(slot.run() for slot in slots), return_exceptions=True)
+    return 1 if slots and all(slot.failed for slot in slots) else 0
+
+
+def run() -> None:
+    load_dotenv()  # локально токен можно держать в .env
     logging.basicConfig(
         level=(_env("LOG_LEVEL") or "INFO").upper(),
         format="%(asctime)s %(levelname)-7s %(message)s",
@@ -411,30 +620,13 @@ def main() -> None:
     )
     logging.getLogger("discord").setLevel(logging.INFO)
 
-    config = read_config()
     start_web_keepalive()  # порт открыт до входа, чтобы Render не счёл сервис упавшим
-
-    for attempt in range(1, LOGIN_TRIES + 1):
-        try:
-            VoiceKeeper(config).run(config.token)
-            return  # штатная остановка
-        except discord.LoginFailure as exc:
-            log.error("✖ Discord не принял токен: %s (попытка %d из %d)", exc, attempt, LOGIN_TRIES)
-            if attempt == LOGIN_TRIES:
-                break
-            pause = LOGIN_PAUSE[min(attempt - 1, len(LOGIN_PAUSE) - 1)]
-            log.error("  повтор через %d с", pause)
-            time.sleep(pause)
-        except KeyboardInterrupt:
-            log.info("⏻ остановка")
-            return
-
-    log.error("  Значение в DISCORD_TOKEN недействительно. Проверьте по шагам:")
-    log.error("  1. Developer Portal → Bot → Reset Token → Copy (старый токен мог быть отозван).")
-    log.error("  2. Render → Environment → DISCORD_TOKEN: вставьте токен целиком, без кавычек и пробелов.")
-    log.error("  3. Save Changes и дождитесь нового деплоя (Render перезапустит сервис сам).")
-    sys.exit(1)
+    try:
+        code = asyncio.run(main())
+    except KeyboardInterrupt:
+        code = 0
+    sys.exit(code)
 
 
 if __name__ == "__main__":
-    main()
+    run()

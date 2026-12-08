@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sys
 import urllib.error
@@ -76,6 +77,7 @@ def main() -> int:
         return 2
 
     print(f"• длина: {len(token)} символов, точек: {token.count('.')}")
+    print(f"• отпечаток: {hashlib.sha256(token.encode('utf-8')).hexdigest()[:12]}")
     if token.isdigit():
         print("✖ это Application ID (только цифры), а нужен токен со вкладки Bot")
         return 1

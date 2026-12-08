@@ -1,15 +1,18 @@
 # Voice Keeper (Python)
 
-Бот сидит в голосовом канале 24/7 и управляется командами в чате:
+Несколько бот-аккаунтов сидят в голосовых каналах 24/7 и слушают команды в чате.
+Список токенов и список каналов задаются переменными окружения.
 
 | Команда | Что делает |
 |---|---|
-| `!on` | заходит в голосовой канал и держится в нём, пока не выключат |
-| `!off` | выходит из канала |
+| `!on` | все боты заходят в свои каналы и держатся там, пока не выключат |
+| `!off` | все выходят из каналов |
+| `!panel` | статус: какой бот в сети и в каком канале |
 
+Отвечает в чат только первый бот из списка — остальные меняют режим молча, чтобы не спамить.
 Команда удаляется после обработки, вместо неё на 5 секунд появляется подтверждение.
-Микрофон и звук выключены, ffmpeg не нужен. Состояние `!on`/`!off` пишется в `state.json`,
-поэтому после перезапуска бот сам возвращается в канал, если был включён.
+Микрофон и звук выключены, ffmpeg не нужен. Состояние пишется в `state.json`,
+поэтому после перезапуска боты сами возвращаются в каналы, если режим был включён.
 
 > Бот-аккаунт со своим токеном. Self-bot (вход под токеном личного аккаунта) запрещён
 > правилами Discord и ведёт к блокировке аккаунта.
@@ -26,6 +29,7 @@
 ## Настройка Discord (5 минут)
 
 1. https://discord.com/developers/applications → *New Application* → **Bot** → *Reset Token*.
+   Одно приложение — один бот. Для нескольких ботов сделайте несколько приложений.
 2. *Bot* → *Privileged Gateway Intents* → включить **MESSAGE CONTENT INTENT**.
    Без него бот не видит текст `!on` / `!off`.
 3. *OAuth2* → *URL Generator*: scope `bot`, права `View Channels`, `Send Messages`,
@@ -45,11 +49,14 @@
 cd discord-voice-bot-py
 py -3 -m venv .venv
 .venv/Scripts/python.exe -m pip install -r requirements.txt   # macOS/Linux: .venv/bin/python
-cp .env.example .env                                          # впишите DISCORD_TOKEN
+cp .env.example .env                                          # впишите DISCORD_TOKENS
 .venv/Scripts/python.exe bot.py
 ```
 
-Напишите `!on` в канале команд — в логе появится `✔ сижу в «…»`, сообщение исчезнет.
+`bot.py` сам читает `.env` рядом с собой — экспортировать переменные не нужно.
+
+Напишите `!on` в канале команд — в логе появится `✔ бот #1 стоит в «…»`, сообщение исчезнет.
+`!panel` покажет, кто в сети.
 
 ## Render
 
@@ -65,8 +72,18 @@ Build Command:
 pip install -r requirements.txt
 ```
 
-Переменные в *Environment*: `DISCORD_TOKEN`, `COMMAND_CHANNEL_ID`, `VOICE_CHANNEL_ID`,
-`OWNER_ID` (необязательно). Токен — только там, в репозиторий его не кладите.
+Переменные в *Environment*:
+
+| Ключ | Значение |
+|---|---|
+| `DISCORD_TOKENS` | токены ботов через запятую |
+| `COMMAND_CHANNEL_ID` | канал для `!on`, `!off`, `!panel` |
+| `VOICE_CHANNEL_IDS` | голосовые каналы через запятую |
+| `OWNER_IDS` | кому можно команды (необязательно) |
+| `COMMAND_GUILD_ID` | сервер для команд (необязательно) |
+
+Токены — только в переменных, в репозиторий их не кладите. Старые одиночные имена
+`DISCORD_TOKEN`, `VOICE_CHANNEL_ID`, `OWNER_ID` тоже работают.
 
 Что учесть:
 
@@ -82,13 +99,13 @@ pip install -r requirements.txt
 
 ## Если в логе `Improper token has been passed`
 
-Значит, Discord не принял значение `DISCORD_TOKEN`. Это не ошибка кода. Проверьте по шагам:
+Значит, Discord не принял значение токена. Это не ошибка кода. Проверьте по шагам:
 
 1. Developer Portal → ваше приложение → **Bot** → *Reset Token* → *Copy*.
    Если старый токен кто-то видел (или он попал на скриншот), он уже недействителен.
-2. Render → сервис → **Environment** → `DISCORD_TOKEN`: вставьте токен целиком, без кавычек
-   и пробелов. Проверьте, что это не `Application ID` (только цифры) и не `Client Secret`.
-   У токена бота три части через две точки: `xxx.yyy.zzz`.
+2. Render → сервис → **Environment** → `DISCORD_TOKENS`: вставьте токены целиком, через
+   запятую, без кавычек и пробелов. Проверьте, что это не `Application ID` (только цифры)
+   и не `Client Secret`. У токена бота три части через две точки: `xxx.yyy.zzz`.
 3. **Save Changes** — Render сам сделает новый деплой с новым значением.
 4. Проверьте, что сервис смотрит на тот репозиторий и ветку, где лежит `bot.py`.
 
@@ -108,9 +125,10 @@ DISCORD_TOKEN='...' .venv/Scripts/python.exe check_token.py
 
 ## Что где в `bot.py`
 
-настройки и их проверка (`normalize_token`/`diagnose_token`/`read_config`) → `load_state`/`save_state`
-(состояние на диске) → `start_web_keepalive` (HTTP-ответчик для Render) → класс `VoiceKeeper`:
-`join_once` и `keeper_loop` (вход в канал, возврат после обрыва/кика, выход по `!off`),
-`set_enabled` (переключатель), `command_on`/`command_off` с удалением сообщения,
+настройки и их проверка (`normalize_token`/`diagnose_token`/`collect_tokens`/`read_config`) →
+`load_state`/`save_state` (состояние на диске) → `Runtime` (общий флаг «включено») →
+`start_web_keepalive` (HTTP-ответчик для Render) → класс `KeeperClient`: `ensure_voice`
+(вход во все каналы списка), `keeper_loop` (возврат после обрыва/кика, выход по `!off`),
+`command_on`/`command_off`/`command_panel`, `respond` (удаление команды и ответ на время),
 `on_voice_state_update` (бота выкинули или перенесли), `on_ready`, `self_ping_loop` →
-`main` (повтор входа при `LoginFailure`, остановка по SIGTERM).
+`Slot` (один токен и его перезапуск) → `main` (несколько ботов разом, остановка по SIGTERM).
