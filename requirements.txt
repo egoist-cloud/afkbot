@@ -1,0 +1,2 @@
+# [voice] ставит PyNaCl и davey — без DAVE Discord с марта 2026 не пускает в голосовой канал.
+discord.py[voice]>=2.7.1,<3
