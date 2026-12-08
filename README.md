@@ -80,9 +80,37 @@ pip install -r requirements.txt
 - **Диск.** `state.json` не переживает репозиторий-пересборку (файловая система эфемерна).
   После деплоя просто отправьте `!on` ещё раз.
 
+## Если в логе `Improper token has been passed`
+
+Значит, Discord не принял значение `DISCORD_TOKEN`. Это не ошибка кода. Проверьте по шагам:
+
+1. Developer Portal → ваше приложение → **Bot** → *Reset Token* → *Copy*.
+   Если старый токен кто-то видел (или он попал на скриншот), он уже недействителен.
+2. Render → сервис → **Environment** → `DISCORD_TOKEN`: вставьте токен целиком, без кавычек
+   и пробелов. Проверьте, что это не `Application ID` (только цифры) и не `Client Secret`.
+   У токена бота три части через две точки: `xxx.yyy.zzz`.
+3. **Save Changes** — Render сам сделает новый деплой с новым значением.
+4. Проверьте, что сервис смотрит на тот репозиторий и ветку, где лежит `bot.py`.
+
+`bot.py` теперь проверяет формат токена до входа и пишет в лог подсказку, что именно не так.
+
+Проверить токен, ничего никому не отправляя, можно локально:
+
+```bash
+cd discord-voice-bot-py
+.venv/Scripts/python.exe check_token.py            # берёт токен из .env
+DISCORD_TOKEN='...' .venv/Scripts/python.exe check_token.py
+```
+
+Скрипт печатает длину и число точек, потом спрашивает у Discord имя бота. Ответы:
+`✔ токен рабочий. Бот: имя` — значение верное; `✖ Discord отклонил токен (401)` — нужно
+сделать Reset Token. Тот же токен вставьте в Render → Environment.
+
 ## Что где в `bot.py`
 
-настройки и их проверка → `load_state`/`save_state`/`set_enabled` (переключатель) →
-`join_once` и `keeper_loop` (вход в канал, возврат после обрыва/кика, выход по `!off`) →
-`start_web_keepalive`/`self_ping_loop` (Render) → команды `!on`/`!off` с удалением
-сообщения → `on_voice_state_update` (бота выкинули или перенесли) → `on_ready` → `main`.
+настройки и их проверка (`normalize_token`/`diagnose_token`/`read_config`) → `load_state`/`save_state`
+(состояние на диске) → `start_web_keepalive` (HTTP-ответчик для Render) → класс `VoiceKeeper`:
+`join_once` и `keeper_loop` (вход в канал, возврат после обрыва/кика, выход по `!off`),
+`set_enabled` (переключатель), `command_on`/`command_off` с удалением сообщения,
+`on_voice_state_update` (бота выкинули или перенесли), `on_ready`, `self_ping_loop` →
+`main` (повтор входа при `LoginFailure`, остановка по SIGTERM).
